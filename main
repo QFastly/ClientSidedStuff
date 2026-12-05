@@ -1,0 +1,1229 @@
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+local camera = Workspace.CurrentCamera
+
+local DEFAULTS = {
+	walkSpeed = 16,
+	jumpPower = 50,
+	flySpeed = 60,
+	hideDepth = 15,
+	gravity = 196.2,
+	hipHeight = 2,
+	spinSpeed = 15,
+	fov = 70,
+	binds = {
+		underground = Enum.KeyCode.V,
+		fly = Enum.KeyCode.F,
+		noclip = Enum.KeyCode.N,
+		infJump = Enum.KeyCode.J,
+		freeze = Enum.KeyCode.Z,
+		freecam = Enum.KeyCode.C,
+		airWalk = Enum.KeyCode.G,
+		sit = Enum.KeyCode.X,
+		ragdoll = Enum.KeyCode.R,
+		toggleUI = Enum.KeyCode.RightShift
+	}
+}
+
+local state = {
+	isHidden = false,
+	savedCFrame = nil,
+	isFlying = false,
+	isNoclip = false,
+	isInfJump = false,
+	isFrozen = false,
+	isFreecam = false,
+	isAirWalk = false,
+	isBhop = false,
+	isSpin = false,
+	noFallDamage = false,
+	swimAnywhere = false,
+	fullbright = false,
+	xray = false,
+	highlightESP = false,
+	nameESP = false,
+	tracers = false,
+	antiAfk = true,
+	uiVisible = true,
+	minimized = false,
+	activeTab = "Move",
+	walkSpeed = DEFAULTS.walkSpeed,
+	jumpPower = DEFAULTS.jumpPower,
+	flySpeed = DEFAULTS.flySpeed,
+	hideDepth = DEFAULTS.hideDepth,
+	gravity = DEFAULTS.gravity,
+	hipHeight = DEFAULTS.hipHeight,
+	spinSpeed = DEFAULTS.spinSpeed,
+	fov = DEFAULTS.fov,
+	waypoint = nil,
+	spectateTarget = nil,
+	loopTpTarget = nil,
+	searchFilter = "",
+	binds = {}
+}
+
+for k, v in pairs(DEFAULTS.binds) do
+	state.binds[k] = v
+end
+
+local listeningAction = nil
+local flyBV, flyBG = nil, nil
+local airPart = nil
+local freecamCF = CFrame.new()
+local freecamRot = Vector2.new()
+local origLighting = {
+	Brightness = Lighting.Brightness,
+	ClockTime = Lighting.ClockTime,
+	FogEnd = Lighting.FogEnd,
+	GlobalShadows = Lighting.GlobalShadows,
+	Ambient = Lighting.Ambient
+}
+local xrayParts = {}
+local espObjects = {}
+local tracerLines = {}
+local uiRefs = {}
+
+local function getCharParts()
+	local char = player.Character
+	if not char then return nil, nil, nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	return char, hum, root
+end
+
+local function applyCharacterStats()
+	local _, hum = getCharParts()
+	if not hum then return end
+	hum.WalkSpeed = state.walkSpeed
+	hum.UseJumpPower = true
+	hum.JumpPower = state.jumpPower
+	if state.hipHeight >= 0 then
+		hum.HipHeight = state.hipHeight
+	end
+end
+
+local function setUnderground(enabled)
+	local _, hum, root = getCharParts()
+	if not hum or not root then
+		state.isHidden = false
+		return
+	end
+	state.isHidden = enabled
+	if enabled then
+		state.savedCFrame = root.CFrame
+		root.Anchored = true
+		root.CFrame = state.savedCFrame * CFrame.new(0, -state.hideDepth, 0)
+		hum:ChangeState(Enum.HumanoidStateType.Physics)
+	else
+		if state.savedCFrame then
+			root.CFrame = state.savedCFrame
+		end
+		if not state.isFrozen and not state.isFreecam then
+			root.Anchored = false
+		end
+		hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+end
+
+local function cleanupFly()
+	if flyBV then flyBV:Destroy() flyBV = nil end
+	if flyBG then flyBG:Destroy() flyBG = nil end
+end
+
+local function setFly(enabled)
+	local _, hum, root = getCharParts()
+	if not hum or not root then
+		state.isFlying = false
+		cleanupFly()
+		return
+	end
+	state.isFlying = enabled
+	if enabled then
+		if state.isHidden then setUnderground(false) end
+		if state.isFrozen then state.isFrozen = false root.Anchored = false end
+		cleanupFly()
+		flyBG = Instance.new("BodyGyro")
+		flyBG.P = 9e4
+		flyBG.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+		flyBG.CFrame = root.CFrame
+		flyBG.Parent = root
+
+		flyBV = Instance.new("BodyVelocity")
+		flyBV.Velocity = Vector3.zero
+		flyBV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+		flyBV.Parent = root
+		hum.PlatformStand = true
+	else
+		cleanupFly()
+		hum.PlatformStand = false
+	end
+end
+
+local function setNoclip(enabled)
+	state.isNoclip = enabled
+	if not enabled then
+		local char = player.Character
+		if char then
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+					part.CanCollide = true
+				end
+			end
+		end
+	end
+end
+
+local function setFreeze(enabled)
+	local _, _, root = getCharParts()
+	state.isFrozen = enabled
+	if root then
+		root.Anchored = enabled or state.isHidden or state.isFreecam
+		if enabled then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+end
+
+local function setFreecam(enabled)
+	local _, hum, root = getCharParts()
+	state.isFreecam = enabled
+	if enabled then
+		freecamCF = camera.CFrame
+		local rx, ry = freecamCF:ToEulerAnglesYXZ()
+		freecamRot = Vector2.new(rx, ry)
+		camera.CameraType = Enum.CameraType.Scriptable
+		if root then root.Anchored = true end
+	else
+		camera.CameraType = Enum.CameraType.Custom
+		if state.spectateTarget and state.spectateTarget.Character then
+			local targetHum = state.spectateTarget.Character:FindFirstChildOfClass("Humanoid")
+			if targetHum then camera.CameraSubject = targetHum end
+		elseif hum then
+			camera.CameraSubject = hum
+		end
+		if root and not state.isHidden and not state.isFrozen then
+			root.Anchored = false
+		end
+	end
+end
+
+local function setAirWalk(enabled)
+	state.isAirWalk = enabled
+	if enabled then
+		if not airPart then
+			airPart = Instance.new("Part")
+			airPart.Name = "ClientAirPlatform"
+			airPart.Size = Vector3.new(12, 1, 12)
+			airPart.Anchored = true
+			airPart.Transparency = 0.65
+			airPart.Material = Enum.Material.Neon
+			airPart.Color = Color3.fromRGB(0, 170, 255)
+			airPart.Parent = Workspace
+		end
+	else
+		if airPart then
+			airPart:Destroy()
+			airPart = nil
+		end
+	end
+end
+
+local function setFullbright(enabled)
+	state.fullbright = enabled
+	if enabled then
+		Lighting.Brightness = 2
+		Lighting.ClockTime = 14
+		Lighting.FogEnd = 100000
+		Lighting.GlobalShadows = false
+		Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+	else
+		Lighting.Brightness = origLighting.Brightness
+		Lighting.ClockTime = origLighting.ClockTime
+		Lighting.FogEnd = origLighting.FogEnd
+		Lighting.GlobalShadows = origLighting.GlobalShadows
+		Lighting.Ambient = origLighting.Ambient
+	end
+end
+
+local function setXray(enabled)
+	state.xray = enabled
+	if enabled then
+		xrayParts = {}
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("BasePart") and not obj:IsDescendantOf(player.Character or Workspace) and obj.Transparency < 0.6 then
+				local isPlayerPart = false
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if plr.Character and obj:IsDescendantOf(plr.Character) then
+						isPlayerPart = true
+						break
+					end
+				end
+				if not isPlayerPart and obj ~= airPart then
+					xrayParts[obj] = obj.Transparency
+					obj.Transparency = 0.65
+				end
+			end
+		end
+	else
+		for part, oldTrans in pairs(xrayParts) do
+			if part and part.Parent then
+				part.Transparency = oldTrans
+			end
+		end
+		xrayParts = {}
+	end
+end
+
+local function clearPlayerVisuals(plr)
+	if espObjects[plr] then
+		for _, item in pairs(espObjects[plr]) do
+			if item and item.Parent then item:Destroy() end
+		end
+		espObjects[plr] = nil
+	end
+	if tracerLines[plr] then
+		tracerLines[plr]:Destroy()
+		tracerLines[plr] = nil
+	end
+end
+
+local function updateAllESP()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local char = plr.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local head = char and char:FindFirstChild("Head")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+			if not espObjects[plr] then espObjects[plr] = {} end
+
+			if state.highlightESP and char then
+				if not espObjects[plr].highlight or not espObjects[plr].highlight.Parent then
+					local hl = Instance.new("Highlight")
+					hl.FillColor = Color3.fromRGB(255, 75, 75)
+					hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+					hl.FillTransparency = 0.5
+					hl.OutlineTransparency = 0
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.Parent = char
+					espObjects[plr].highlight = hl
+				end
+			else
+				if espObjects[plr].highlight then
+					espObjects[plr].highlight:Destroy()
+					espObjects[plr].highlight = nil
+				end
+			end
+
+			if state.nameESP and head and root then
+				local bb = espObjects[plr].billboard
+				if not bb or not bb.Parent then
+					bb = Instance.new("BillboardGui")
+					bb.Size = UDim2.new(0, 160, 0, 36)
+					bb.StudsOffset = Vector3.new(0, 2.5, 0)
+					bb.AlwaysOnTop = true
+					bb.Parent = head
+
+					local lbl = Instance.new("TextLabel")
+					lbl.Name = "Info"
+					lbl.Size = UDim2.new(1, 0, 1, 0)
+					lbl.BackgroundTransparency = 1
+					lbl.TextColor3 = Color3.fromRGB(255, 240, 120)
+					lbl.TextStrokeTransparency = 0.3
+					lbl.Font = Enum.Font.GothamBold
+					lbl.TextSize = 12
+					lbl.Parent = bb
+					espObjects[plr].billboard = bb
+				end
+				local _, _, myRoot = getCharParts()
+				local dist = myRoot and math.floor((myRoot.Position - root.Position).Magnitude) or 0
+				local hp = hum and math.floor(hum.Health) or 0
+				bb.Info.Text = string.format("%s\n[%d HP | %dm]", plr.DisplayName, hp, dist)
+			else
+				if espObjects[plr].billboard then
+					espObjects[plr].billboard:Destroy()
+					espObjects[plr].billboard = nil
+				end
+			end
+		end
+	end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "UltimateClientSuite"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local tracerFolder = Instance.new("Frame")
+tracerFolder.Name = "Tracers"
+tracerFolder.Size = UDim2.new(1, 0, 1, 0)
+tracerFolder.BackgroundTransparency = 1
+tracerFolder.Parent = gui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 340, 0, 440)
+mainFrame.Position = UDim2.new(0, 20, 0.5, -220)
+mainFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = gui
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = mainFrame
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(58, 64, 82)
+mainStroke.Thickness = 1.5
+mainStroke.Parent = mainFrame
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 36)
+titleBar.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = mainFrame
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 10)
+titleCorner.Parent = titleBar
+local titleFix = Instance.new("Frame")
+titleFix.Size = UDim2.new(1, 0, 0, 10)
+titleFix.Position = UDim2.new(0, 0, 1, -10)
+titleFix.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+titleFix.BorderSizePixel = 0
+titleFix.Parent = titleBar
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -80, 1, 0)
+titleLabel.Position = UDim2.new(0, 12, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "CLIENT CONTROL SUITE"
+titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 13
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = titleBar
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 28, 0, 24)
+minBtn.Position = UDim2.new(1, -34, 0.5, -12)
+minBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.Parent = titleBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -16, 0, 28)
+tabBar.Position = UDim2.new(0, 8, 0, 42)
+tabBar.BackgroundColor3 = Color3.fromRGB(28, 31, 40)
+tabBar.BorderSizePixel = 0
+tabBar.Parent = mainFrame
+Instance.new("UICorner", tabBar).CornerRadius = UDim.new(0, 6)
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+tabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+tabLayout.Padding = UDim.new(0, 4)
+tabLayout.Parent = tabBar
+local contentContainer = Instance.new("Frame")
+contentContainer.Size = UDim2.new(1, -16, 1, -116)
+contentContainer.Position = UDim2.new(0, 8, 0, 76)
+contentContainer.BackgroundTransparency = 1
+contentContainer.Parent = mainFrame
+local footerBar = Instance.new("Frame")
+footerBar.Size = UDim2.new(1, -16, 0, 30)
+footerBar.Position = UDim2.new(0, 8, 1, -36)
+footerBar.BackgroundColor3 = Color3.fromRGB(28, 31, 40)
+footerBar.BorderSizePixel = 0
+footerBar.Parent = mainFrame
+Instance.new("UICorner", footerBar).CornerRadius = UDim.new(0, 6)
+local coordLabel = Instance.new("TextLabel")
+coordLabel.Size = UDim2.new(0.58, 0, 1, 0)
+coordLabel.Position = UDim2.new(0, 8, 0, 0)
+coordLabel.BackgroundTransparency = 1
+coordLabel.Text = "XYZ: 0, 0, 0"
+coordLabel.TextColor3 = Color3.fromRGB(165, 175, 200)
+coordLabel.Font = Enum.Font.Code
+coordLabel.TextSize = 11
+coordLabel.TextXAlignment = Enum.TextXAlignment.Left
+coordLabel.Parent = footerBar
+local resetBtn = Instance.new("TextButton")
+resetBtn.Size = UDim2.new(0.38, 0, 0, 22)
+resetBtn.Position = UDim2.new(0.60, 0, 0.5, -11)
+resetBtn.BackgroundColor3 = Color3.fromRGB(175, 52, 52)
+resetBtn.Text = "Reset Defaults"
+resetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+resetBtn.Font = Enum.Font.GothamBold
+resetBtn.TextSize = 11
+resetBtn.Parent = footerBar
+Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0, 5)
+local tabs = {"Move", "Physics", "Visual", "Players", "Binds"}
+local tabFrames = {}
+local tabButtons = {}
+for _, name in ipairs(tabs) do
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0.188, 0, 0, 22)
+btn.BackgroundColor3 = name == state.activeTab and Color3.fromRGB(62, 114, 232) or Color3.fromRGB(38, 42, 54)
+btn.Text = name
+btn.TextColor3 = Color3.fromRGB(240, 240, 245)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 11
+btn.Parent = tabBar
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+tabButtons[name] = btn
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, 0, 1, 0)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 4
+scroll.ScrollBarImageColor3 = Color3.fromRGB(85, 95, 120)
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Visible = (name == state.activeTab)
+scroll.Parent = contentContainer
+local list = Instance.new("UIListLayout")
+list.Padding = UDim.new(0, 6)
+list.SortOrder = Enum.SortOrder.LayoutOrder
+list.Parent = scroll
+local pad = Instance.new("UIPadding")
+pad.PaddingRight = UDim.new(0, 6)
+pad.PaddingBottom = UDim.new(0, 4)
+pad.Parent = scroll
+tabFrames[name] = scroll
+btn.MouseButton1Click:Connect(function()
+state.activeTab = name
+for tName, frame in pairs(tabFrames) do
+frame.Visible = (tName == name)
+tabButtons[tName].BackgroundColor3 = (tName == name) and Color3.fromRGB(62, 114, 232) or Color3.fromRGB(38, 42, 54)
+end
+end)
+end
+local function createToggle(parent, labelText, getFn, setFn)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 32)
+row.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+row.BorderSizePixel = 0
+row.Parent = parent
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -76, 1, 0)
+lbl.Position = UDim2.new(0, 10, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.Text = labelText
+lbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+lbl.Font = Enum.Font.GothamMedium
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.Parent = row
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 58, 0, 22)
+btn.Position = UDim2.new(1, -66, 0.5, -11)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 11
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Parent = row
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+local function refresh()
+local on = getFn()
+btn.Text = on and "ON" or "OFF"
+btn.BackgroundColor3 = on and Color3.fromRGB(46, 168, 92) or Color3.fromRGB(70, 76, 92)
+end
+btn.MouseButton1Click:Connect(function()
+setFn(not getFn())
+refresh()
+end)
+refresh()
+table.insert(uiRefs, refresh)
+return refresh
+end
+local function createNumberInput(parent, labelText, getFn, setFn, minVal, maxVal)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 32)
+row.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+row.BorderSizePixel = 0
+row.Parent = parent
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -86, 1, 0)
+lbl.Position = UDim2.new(0, 10, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.Text = labelText
+lbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+lbl.Font = Enum.Font.GothamMedium
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.Parent = row
+local box = Instance.new("TextBox")
+box.Size = UDim2.new(0, 68, 0, 22)
+box.Position = UDim2.new(1, -76, 0.5, -11)
+box.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+box.TextColor3 = Color3.fromRGB(130, 210, 255)
+box.Font = Enum.Font.Code
+box.TextSize = 12
+box.ClearTextOnFocus = false
+box.Text = tostring(getFn())
+box.Parent = row
+Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+local function refresh()
+box.Text = tostring(getFn())
+end
+box.FocusLost:Connect(function()
+local num = tonumber(box.Text)
+if num then
+num = math.clamp(num, minVal, maxVal)
+setFn(num)
+end
+refresh()
+end)
+table.insert(uiRefs, refresh)
+return refresh
+end
+local function createActionButton(parent, labelText, btnText, color, callback)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 32)
+row.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+row.BorderSizePixel = 0
+row.Parent = parent
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -96, 1, 0)
+lbl.Position = UDim2.new(0, 10, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.Text = labelText
+lbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+lbl.Font = Enum.Font.GothamMedium
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.Parent = row
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 78, 0, 22)
+btn.Position = UDim2.new(1, -86, 0.5, -11)
+btn.BackgroundColor3 = color or Color3.fromRGB(62, 114, 232)
+btn.Text = btnText
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 11
+btn.Parent = row
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+btn.MouseButton1Click:Connect(callback)
+end
+local function refreshAllUI()
+for _, fn in ipairs(uiRefs) do
+fn()
+end
+end
+local moveTab = tabFrames["Move"]
+createToggle(moveTab, "Underground Hide", function() return state.isHidden end, function(v) setUnderground(v) end)
+createNumberInput(moveTab, "Hide Depth (Studs)", function() return state.hideDepth end, function(v)
+state.hideDepth = v
+if state.isHidden and state.savedCFrame then
+local _, _, root = getCharParts()
+if root then root.CFrame = state.savedCFrame * CFrame.new(0, -state.hideDepth, 0) end
+end
+end, 1, 450)
+createToggle(moveTab, "Fly Mode (WASD + Space/Shift)", function() return state.isFlying end, function(v) setFly(v) end)
+createToggle(moveTab, "Noclip (Walk Through Walls)", function() return state.isNoclip end, function(v) setNoclip(v) end)
+createToggle(moveTab, "Infinite Air Jump", function() return state.isInfJump end, function(v) state.isInfJump = v end)
+createToggle(moveTab, "Auto Bunny Hop", function() return state.isBhop end, function(v) state.isBhop = v end)
+createToggle(moveTab, "Air Walk Platform", function() return state.isAirWalk end, function(v) setAirWalk(v) end)
+createToggle(moveTab, "Freeze / Anchor Self", function() return state.isFrozen end, function(v) setFreeze(v) end)
+createNumberInput(moveTab, "Walk Speed", function() return state.walkSpeed end, function(v)
+state.walkSpeed = v
+applyCharacterStats()
+end, 0, 500)
+createNumberInput(moveTab, "Jump Power", function() return state.jumpPower end, function(v)
+state.jumpPower = v
+applyCharacterStats()
+end, 0, 500)
+createNumberInput(moveTab, "Fly Speed", function() return state.flySpeed end, function(v)
+state.flySpeed = v
+end, 1, 500)
+local physTab = tabFrames["Physics"]
+createToggle(physTab, "Freecam (Detached Camera)", function() return state.isFreecam end, function(v) setFreecam(v) end)
+createActionButton(physTab, "Teleport Upward", "+50 Studs", Color3.fromRGB(54, 130, 210), function()
+local _, _, root = getCharParts()
+if root then
+root.CFrame = root.CFrame + Vector3.new(0, 50, 0)
+if state.isHidden then state.savedCFrame = root.CFrame * CFrame.new(0, state.hideDepth, 0) end
+end
+end)
+createActionButton(physTab, "Save Current Waypoint", "Save Pos", Color3.fromRGB(46, 155, 110), function()
+local _, _, root = getCharParts()
+if root then state.waypoint = root.CFrame end
+end)
+createActionButton(physTab, "Teleport to Waypoint", "Load Pos", Color3.fromRGB(62, 114, 232), function()
+local _, _, root = getCharParts()
+if root and state.waypoint then
+root.CFrame = state.waypoint
+if state.isHidden then state.savedCFrame = state.waypoint end
+end
+end)
+createToggle(physTab, "Spin Bot", function() return state.isSpin end, function(v) state.isSpin = v end)
+createNumberInput(physTab, "Spin Speed", function() return state.spinSpeed end, function(v) state.spinSpeed = v end, 1, 200)
+createToggle(physTab, "No Fall Damage (Clamp Fall)", function() return state.noFallDamage end, function(v) state.noFallDamage = v end)
+createToggle(physTab, "Swim Anywhere (Air Swim)", function() return state.swimAnywhere end, function(v)
+state.swimAnywhere = v
+local _, hum = getCharParts()
+if hum and not v then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+end)
+createNumberInput(physTab, "World Gravity", function() return state.gravity end, function(v)
+state.gravity = v
+Workspace.Gravity = v
+end, 0, 1000)
+createNumberInput(physTab, "Hip Height", function() return state.hipHeight end, function(v)
+state.hipHeight = v
+applyCharacterStats()
+end, 0, 100)
+createActionButton(physTab, "Sit / Stand Toggle", "Toggle Sit", Color3.fromRGB(95, 85, 175), function()
+local _, hum = getCharParts()
+if hum then hum.Sit = not hum.Sit end
+end)
+createActionButton(physTab, "Ragdoll / Trip Toggle", "Trip", Color3.fromRGB(165, 95, 55), function()
+local _, hum = getCharParts()
+if hum then
+local rag = hum:GetState() == Enum.HumanoidStateType.Physics
+hum:ChangeState(rag and Enum.HumanoidStateType.GettingUp or Enum.HumanoidStateType.Physics)
+end
+end)
+local visTab = tabFrames["Visual"]
+local fovCard = Instance.new("Frame")
+fovCard.Size = UDim2.new(1, 0, 0, 48)
+fovCard.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+fovCard.BorderSizePixel = 0
+fovCard.Parent = visTab
+Instance.new("UICorner", fovCard).CornerRadius = UDim.new(0, 6)
+local fovLbl = Instance.new("TextLabel")
+fovLbl.Size = UDim2.new(1, -20, 0, 20)
+fovLbl.Position = UDim2.new(0, 10, 0, 4)
+fovLbl.BackgroundTransparency = 1
+fovLbl.Text = "Camera FOV: " .. tostring(state.fov)
+fovLbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+fovLbl.Font = Enum.Font.GothamMedium
+fovLbl.TextSize = 12
+fovLbl.TextXAlignment = Enum.TextXAlignment.Left
+fovLbl.Parent = fovCard
+local sliderBg = Instance.new("Frame")
+sliderBg.Size = UDim2.new(1, -20, 0, 8)
+sliderBg.Position = UDim2.new(0, 10, 0, 30)
+sliderBg.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+sliderBg.BorderSizePixel = 0
+sliderBg.Parent = fovCard
+Instance.new("UICorner", sliderBg).CornerRadius = UDim.new(1, 0)
+local sliderFill = Instance.new("Frame")
+sliderFill.Size = UDim2.new((state.fov - 30) / 90, 0, 1, 0)
+sliderFill.BackgroundColor3 = Color3.fromRGB(62, 114, 232)
+sliderFill.BorderSizePixel = 0
+sliderFill.Parent = sliderBg
+Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(1, 0)
+local draggingFov = false
+local function updateFovFromX(xPos)
+local rel = math.clamp((xPos - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
+local val = math.floor(30 + rel * 90 + 0.5)
+state.fov = val
+camera.FieldOfView = val
+fovLbl.Text = "Camera FOV: " .. tostring(val)
+sliderFill.Size = UDim2.new(rel, 0, 1, 0)
+end
+sliderBg.InputBegan:Connect(function(inp)
+if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingFov = true
+updateFovFromX(inp.Position.X)
+end
+end)
+table.insert(uiRefs, function()
+local rel = math.clamp((state.fov - 30) / 90, 0, 1)
+fovLbl.Text = "Camera FOV: " .. tostring(state.fov)
+sliderFill.Size = UDim2.new(rel, 0, 1, 0)
+end)
+createToggle(visTab, "Fullbright (No Shadows/Fog)", function() return state.fullbright end, function(v) setFullbright(v) end)
+createToggle(visTab, "X-Ray World Walls", function() return state.xray end, function(v) setXray(v) end)
+createToggle(visTab, "Player Highlight ESP", function() return state.highlightESP end, function(v) state.highlightESP = v updateAllESP() end)
+createToggle(visTab, "Player Name & Distance ESP", function() return state.nameESP end, function(v) state.nameESP = v updateAllESP() end)
+createToggle(visTab, "Player Screen Tracers", function() return state.tracers end, function(v)
+state.tracers = v
+if not v then
+for _, line in pairs(tracerLines) do line.Visible = false end
+end
+end)
+createToggle(visTab, "Anti-AFK Idle Prevention", function() return state.antiAfk end, function(v) state.antiAfk = v end)
+createActionButton(visTab, "Re-Apply Speed & Jump", "Sync", Color3.fromRGB(46, 155, 110), function() applyCharacterStats() end)
+createActionButton(visTab, "Force Character Respawn", "Respawn", Color3.fromRGB(185, 65, 65), function()
+local _, hum = getCharParts()
+if hum then hum.Health = 0 end
+end)
+local plrTab = tabFrames["Players"]
+local searchBox = Instance.new("TextBox")
+searchBox.Size = UDim2.new(1, 0, 0, 28)
+searchBox.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+searchBox.PlaceholderText = "Search player name..."
+searchBox.PlaceholderColor3 = Color3.fromRGB(120, 128, 150)
+searchBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 12
+searchBox.Text = ""
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = plrTab
+Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 6)
+local stopSpecBtn = Instance.new("TextButton")
+stopSpecBtn.Size = UDim2.new(1, 0, 0, 26)
+stopSpecBtn.BackgroundColor3 = Color3.fromRGB(175, 60, 60)
+stopSpecBtn.Text = "Stop Spectate / Loop TP"
+stopSpecBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+stopSpecBtn.Font = Enum.Font.GothamBold
+stopSpecBtn.TextSize = 11
+stopSpecBtn.Parent = plrTab
+Instance.new("UICorner", stopSpecBtn).CornerRadius = UDim.new(0, 6)
+local playerRows = {}
+local function stopPlayerTargets()
+state.spectateTarget = nil
+state.loopTpTarget = nil
+local _, hum = getCharParts()
+if hum and not state.isFreecam then
+camera.CameraSubject = hum
+end
+end
+stopSpecBtn.MouseButton1Click:Connect(stopPlayerTargets)
+local function rebuildPlayerList()
+for _, row in ipairs(playerRows) do
+row:Destroy()
+end
+playerRows = {}
+local filter = string.lower(state.searchFilter)
+for _, plr in ipairs(Players:GetPlayers()) do
+if plr ~= player then
+local matchName = string.find(string.lower(plr.Name), filter, 1, true)
+local matchDisp = string.find(string.lower(plr.DisplayName), filter, 1, true)
+if filter == "" or matchName or matchDisp then
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 34)
+row.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+row.BorderSizePixel = 0
+row.Parent = plrTab
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+local nameLbl = Instance.new("TextLabel")
+nameLbl.Size = UDim2.new(1, -148, 1, 0)
+nameLbl.Position = UDim2.new(0, 8, 0, 0)
+nameLbl.BackgroundTransparency = 1
+nameLbl.Text = plr.DisplayName
+nameLbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+nameLbl.Font = Enum.Font.GothamMedium
+nameLbl.TextSize = 11
+nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+nameLbl.Parent = row
+local tpBtn = Instance.new("TextButton")
+tpBtn.Size = UDim2.new(0, 38, 0, 22)
+tpBtn.Position = UDim2.new(1, -142, 0.5, -11)
+tpBtn.BackgroundColor3 = Color3.fromRGB(62, 114, 232)
+tpBtn.Text = "TP"
+tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+tpBtn.Font = Enum.Font.GothamBold
+tpBtn.TextSize = 10
+tpBtn.Parent = row
+Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 4)
+local specBtn = Instance.new("TextButton")
+specBtn.Size = UDim2.new(0, 46, 0, 22)
+specBtn.Position = UDim2.new(1, -100, 0.5, -11)
+specBtn.BackgroundColor3 = state.spectateTarget == plr and Color3.fromRGB(46, 168, 92) or Color3.fromRGB(70, 76, 92)
+specBtn.Text = "View"
+specBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+specBtn.Font = Enum.Font.GothamBold
+specBtn.TextSize = 10
+specBtn.Parent = row
+Instance.new("UICorner", specBtn).CornerRadius = UDim.new(0, 4)
+local loopBtn = Instance.new("TextButton")
+loopBtn.Size = UDim2.new(0, 46, 0, 22)
+loopBtn.Position = UDim2.new(1, -50, 0.5, -11)
+loopBtn.BackgroundColor3 = state.loopTpTarget == plr and Color3.fromRGB(210, 130, 40) or Color3.fromRGB(70, 76, 92)
+loopBtn.Text = "Loop"
+loopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+loopBtn.Font = Enum.Font.GothamBold
+loopBtn.TextSize = 10
+loopBtn.Parent = row
+Instance.new("UICorner", loopBtn).CornerRadius = UDim.new(0, 4)
+tpBtn.MouseButton1Click:Connect(function()
+local _, _, myRoot = getCharParts()
+local tRoot = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+if myRoot and tRoot then
+myRoot.CFrame = tRoot.CFrame * CFrame.new(0, 0, 3)
+if state.isHidden then
+state.savedCFrame = myRoot.CFrame
+myRoot.CFrame = state.savedCFrame * CFrame.new(0, -state.hideDepth, 0)
+end
+end
+end)
+specBtn.MouseButton1Click:Connect(function()
+if state.spectateTarget == plr then
+stopPlayerTargets()
+else
+state.spectateTarget = plr
+local tHum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+if tHum and not state.isFreecam then
+camera.CameraSubject = tHum
+end
+end
+rebuildPlayerList()
+end)
+loopBtn.MouseButton1Click:Connect(function()
+if state.loopTpTarget == plr then
+state.loopTpTarget = nil
+else
+state.loopTpTarget = plr
+end
+rebuildPlayerList()
+end)
+table.insert(playerRows, row)
+end
+end
+end
+end
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+state.searchFilter = searchBox.Text
+rebuildPlayerList()
+end)
+Players.PlayerAdded:Connect(rebuildPlayerList)
+Players.PlayerRemoving:Connect(function(plr)
+if state.spectateTarget == plr or state.loopTpTarget == plr then
+stopPlayerTargets()
+end
+clearPlayerVisuals(plr)
+rebuildPlayerList()
+end)
+rebuildPlayerList()
+local bindsTab = tabFrames["Binds"]
+local bindList = {
+{"underground", "Underground Hide"},
+{"fly", "Fly Mode"},
+{"noclip", "Noclip"},
+{"infJump", "Infinite Jump"},
+{"freeze", "Freeze / Anchor"},
+{"freecam", "Freecam Mode"},
+{"airWalk", "Air Walk Platform"},
+{"sit", "Sit Toggle"},
+{"ragdoll", "Ragdoll / Trip"},
+{"toggleUI", "Show / Hide Menu"}
+}
+for _, entry in ipairs(bindList) do
+local actionKey, labelText = entry[1], entry[2]
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 32)
+row.BackgroundColor3 = Color3.fromRGB(31, 35, 45)
+row.BorderSizePixel = 0
+row.Parent = bindsTab
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -106, 1, 0)
+lbl.Position = UDim2.new(0, 10, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.Text = labelText
+lbl.TextColor3 = Color3.fromRGB(230, 234, 245)
+lbl.Font = Enum.Font.GothamMedium
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.Parent = row
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 88, 0, 22)
+btn.Position = UDim2.new(1, -96, 0.5, -11)
+btn.BackgroundColor3 = Color3.fromRGB(45, 50, 64)
+btn.Text = state.binds[actionKey].Name
+btn.TextColor3 = Color3.fromRGB(160, 215, 255)
+btn.Font = Enum.Font.Code
+btn.TextSize = 11
+btn.Parent = row
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+local function refresh()
+btn.Text = (listeningAction == actionKey) and "[Press Key]" or state.binds[actionKey].Name
+btn.BackgroundColor3 = (listeningAction == actionKey) and Color3.fromRGB(190, 120, 40) or Color3.fromRGB(45, 50, 64)
+end
+btn.MouseButton1Click:Connect(function()
+listeningAction = actionKey
+refreshAllUI()
+end)
+table.insert(uiRefs, refresh)
+end
+resetBtn.MouseButton1Click:Connect(function()
+if state.isHidden then setUnderground(false) end
+if state.isFlying then setFly(false) end
+if state.isNoclip then setNoclip(false) end
+if state.isFrozen then setFreeze(false) end
+if state.isFreecam then setFreecam(false) end
+if state.isAirWalk then setAirWalk(false) end
+if state.fullbright then setFullbright(false) end
+if state.xray then setXray(false) end
+stopPlayerTargets()
+state.isInfJump = false
+state.isBhop = false
+state.isSpin = false
+state.noFallDamage = false
+state.swimAnywhere = false
+state.highlightESP = false
+state.nameESP = false
+state.tracers = false
+state.antiAfk = true
+state.walkSpeed = DEFAULTS.walkSpeed
+state.jumpPower = DEFAULTS.jumpPower
+state.flySpeed = DEFAULTS.flySpeed
+state.hideDepth = DEFAULTS.hideDepth
+state.gravity = DEFAULTS.gravity
+state.hipHeight = DEFAULTS.hipHeight
+state.spinSpeed = DEFAULTS.spinSpeed
+state.fov = DEFAULTS.fov
+Workspace.Gravity = DEFAULTS.gravity
+camera.FieldOfView = DEFAULTS.fov
+applyCharacterStats()
+updateAllESP()
+for _, line in pairs(tracerLines) do line.Visible = false end
+for k, v in pairs(DEFAULTS.binds) do
+state.binds[k] = v
+end
+listeningAction = nil
+refreshAllUI()
+rebuildPlayerList()
+end)
+minBtn.MouseButton1Click:Connect(function()
+state.minimized = not state.minimized
+tabBar.Visible = not state.minimized
+contentContainer.Visible = not state.minimized
+footerBar.Visible = not state.minimized
+titleFix.Visible = not state.minimized
+mainFrame.Size = state.minimized and UDim2.new(0, 340, 0, 36) or UDim2.new(0, 340, 0, 440)
+minBtn.Text = state.minimized and "+" or "-"
+end)
+local draggingWindow = false
+local dragStart, startPos
+titleBar.InputBegan:Connect(function(inp)
+if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingWindow = true
+dragStart = inp.Position
+startPos = mainFrame.Position
+end
+end)
+UserInputService.InputChanged:Connect(function(inp)
+if draggingWindow and inp.UserInputType == Enum.UserInputType.MouseMovement then
+local delta = inp.Position - dragStart
+mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+elseif draggingFov and inp.UserInputType == Enum.UserInputType.MouseMovement then
+updateFovFromX(inp.Position.X)
+end
+end)
+UserInputService.InputEnded:Connect(function(inp)
+if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingWindow = false
+draggingFov = false
+end
+end)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+if listeningAction and input.UserInputType == Enum.UserInputType.Keyboard then
+state.binds[listeningAction] = input.KeyCode
+listeningAction = nil
+refreshAllUI()
+return
+end
+if input.UserInputType == Enum.UserInputType.MouseButton1 then
+local ctrlDown = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+if ctrlDown and mouse.Hit then
+local _, _, root = getCharParts()
+if root then
+local dest = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0))
+root.CFrame = dest
+if state.isHidden then
+state.savedCFrame = dest
+root.CFrame = dest * CFrame.new(0, -state.hideDepth, 0)
+end
+end
+end
+end
+if gameProcessed then return end
+if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+local code = input.KeyCode
+if code == state.binds.toggleUI then
+state.uiVisible = not state.uiVisible
+mainFrame.Visible = state.uiVisible
+elseif code == state.binds.underground then
+setUnderground(not state.isHidden)
+refreshAllUI()
+elseif code == state.binds.fly then
+setFly(not state.isFlying)
+refreshAllUI()
+elseif code == state.binds.noclip then
+setNoclip(not state.isNoclip)
+refreshAllUI()
+elseif code == state.binds.infJump then
+state.isInfJump = not state.isInfJump
+refreshAllUI()
+elseif code == state.binds.freeze then
+setFreeze(not state.isFrozen)
+refreshAllUI()
+elseif code == state.binds.freecam then
+setFreecam(not state.isFreecam)
+refreshAllUI()
+elseif code == state.binds.airWalk then
+setAirWalk(not state.isAirWalk)
+refreshAllUI()
+elseif code == state.binds.sit then
+local _, hum = getCharParts()
+if hum then hum.Sit = not hum.Sit end
+elseif code == state.binds.ragdoll then
+local _, hum = getCharParts()
+if hum then
+local rag = hum:GetState() == Enum.HumanoidStateType.Physics
+hum:ChangeState(rag and Enum.HumanoidStateType.GettingUp or Enum.HumanoidStateType.Physics)
+end
+end
+end)
+UserInputService.JumpRequest:Connect(function()
+if state.isInfJump then
+local _, hum = getCharParts()
+if hum then
+hum:ChangeState(Enum.HumanoidStateType.Jumping)
+end
+end
+end)
+player.Idled:Connect(function()
+if state.antiAfk then
+VirtualUser:CaptureController()
+VirtualUser:ClickButton2(Vector2.new())
+end
+end)
+player.CharacterAdded:Connect(function(char)
+state.isHidden = false
+state.savedCFrame = nil
+if state.isFlying then setFly(false) end
+if state.isFrozen then state.isFrozen = false end
+if state.isFreecam then setFreecam(false) end
+refreshAllUI()
+local hum = char:WaitForChild("Humanoid", 5)
+if hum then
+task.wait(0.1)
+applyCharacterStats()
+end
+end)
+local espTimer = 0
+RunService.RenderStepped:Connect(function(dt)
+local char, hum, root = getCharParts()
+if root then
+local p = root.Position
+coordLabel.Text = string.format("XYZ: %d, %d, %d", math.floor(p.X), math.floor(p.Y), math.floor(p.Z))
+end
+if state.isFlying and root and flyBV and flyBG then
+local moveDir = Vector3.zero
+local cf = camera.CFrame
+if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir += cf.LookVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir -= cf.LookVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir += cf.RightVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir -= cf.RightVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDir += Vector3.new(0, 1, 0) end
+if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+moveDir -= Vector3.new(0, 1, 0)
+end
+if moveDir.Magnitude > 0 then moveDir = moveDir.Unit end
+flyBV.Velocity = moveDir * state.flySpeed
+flyBG.CFrame = cf
+end
+if state.isFreecam then
+local delta = UserInputService:GetMouseDelta()
+if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+freecamRot = Vector2.new(
+math.clamp(freecamRot.X - delta.Y * 0.004, -1.5, 1.5),
+freecamRot.Y - delta.X * 0.004
+)
+end
+local rotCF = CFrame.fromEulerAnglesYXZ(freecamRot.X, freecamRot.Y, 0)
+local moveVec = Vector3.zero
+if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveVec += rotCF.LookVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveVec -= rotCF.LookVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveVec += rotCF.RightVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveVec -= rotCF.RightVector end
+if UserInputService:IsKeyDown(Enum.KeyCode.Space) or UserInputService:IsKeyDown(Enum.KeyCode.E) then
+moveVec += Vector3.new(0, 1, 0)
+end
+if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+moveVec -= Vector3.new(0, 1, 0)
+end
+local spd = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) and (state.flySpeed * 2.5) or state.flySpeed
+if moveVec.Magnitude > 0 then moveVec = moveVec.Unit end
+freecamCF = CFrame.new(freecamCF.Position + moveVec * spd * dt) * rotCF
+camera.CFrame = freecamCF
+end
+if state.isAirWalk and airPart and root then
+airPart.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.5, root.Position.Z)
+end
+if state.isBhop and hum and hum.FloorMaterial ~= Enum.Material.Air and hum.MoveDirection.Magnitude > 0 then
+hum:ChangeState(Enum.HumanoidStateType.Jumping)
+end
+if state.isSpin and root and not state.isHidden and not state.isFrozen then
+root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(state.spinSpeed), 0)
+end
+if state.noFallDamage and root then
+local vel = root.AssemblyLinearVelocity
+if vel.Y < -55 then
+root.AssemblyLinearVelocity = Vector3.new(vel.X, -55, vel.Z)
+end
+end
+if state.swimAnywhere and hum then
+hum:ChangeState(Enum.HumanoidStateType.Swimming)
+end
+if state.loopTpTarget and root then
+local tRoot = state.loopTpTarget.Character and state.loopTpTarget.Character:FindFirstChild("HumanoidRootPart")
+if tRoot then
+root.CFrame = tRoot.CFrame * CFrame.new(0, 0, 3)
+end
+end
+if state.tracers then
+local vpSize = camera.ViewportSize
+local origin = Vector2.new(vpSize.X * 0.5, vpSize.Y)
+for _, plr in ipairs(Players:GetPlayers()) do
+if plr ~= player then
+local tRoot = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+local line = tracerLines[plr]
+if not line then
+line = Instance.new("Frame")
+line.AnchorPoint = Vector2.new(0.5, 0.5)
+line.BackgroundColor3 = Color3.fromRGB(255, 85, 85)
+line.BorderSizePixel = 0
+line.Parent = tracerFolder
+tracerLines[plr] = line
+end
+if tRoot then
+local screenPos, onScreen = camera:WorldToViewportPoint(tRoot.Position)
+if onScreen and screenPos.Z > 0 then
+local targetPt = Vector2.new(screenPos.X, screenPos.Y)
+local diff = targetPt - origin
+local mid = (origin + targetPt) * 0.5
+line.Visible = true
+line.Position = UDim2.fromOffset(mid.X, mid.Y)
+line.Size = UDim2.fromOffset(diff.Magnitude, 1.5)
+line.Rotation = math.deg(math.atan2(diff.Y, diff.X))
+else
+line.Visible = false
+end
+else
+line.Visible = false
+end
+end
+end
+end
+espTimer += dt
+if espTimer >= 0.4 then
+espTimer = 0
+if state.highlightESP or state.nameESP then
+updateAllESP()
+end
+end
+end)
+RunService.Stepped:Connect(function()
+if state.isNoclip then
+local char = player.Character
+if char then
+for _, part in ipairs(char:GetDescendants()) do
+if part:IsA("BasePart") then
+part.CanCollide = false
+end
+end
+end
+end
+end)
